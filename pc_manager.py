@@ -263,6 +263,25 @@ def manage_parts(mac, parts, names, prices):
 
 # ---------- 자동 감지 (Windows) ----------
 CREATE_NO_WINDOW = 0x08000000
+MAKER_MAP = {
+    "GenuineIntel": "Intel", "Intel Corporation": "Intel", "Intel": "Intel",
+    "AuthenticAMD": "AMD", "Advanced Micro Devices, Inc.": "AMD", "Advanced Micro Devices": "AMD", "AMD": "AMD",
+    "NVIDIA": "NVIDIA",
+}
+MEM_MAKER_MAP = {  # JEDEC 제조사 코드(메모리 모듈이 16진수로 보고하는 경우)
+    "0xCE00": "Samsung", "0x80CE": "Samsung", "0x802C": "Micron", "0x80AD": "SK hynix",
+    "0x059B": "Crucial", "0x0198": "Kingston", "0x80AD ": "SK hynix",
+}
+DISK_MAKERS = [("SAMSUNG", "삼성전자"), ("WDC", "Western Digital"), ("WD", "Western Digital"),
+               ("SEAGATE", "Seagate"), ("ST", "Seagate"), ("TOSHIBA", "Toshiba"), ("HGST", "HGST"),
+               ("CRUCIAL", "Crucial"), ("KINGSTON", "Kingston"), ("SK HYNIX", "SK hynix"),
+               ("HYNIX", "SK hynix"), ("MICRON", "Micron"), ("INTEL", "Intel"), ("KIOXIA", "Kioxia"),
+               ("SANDISK", "SanDisk"), ("LEXAR", "Lexar")]
+SSD_RE = re.compile(r"SSD|NVME|M\.2|990|980|970|870|860|EVO|QVO")
+
+
+def clean(v):
+    return re.sub(r"\s+", " ", str(v or "")).strip()
 
 
 def ps_json(cmd):
@@ -291,41 +310,74 @@ def detect_macs():
                      "| Select-Object Name,MacAddress"):
         mac = norm_mac(str(r.get("MacAddress") or ""))
         if mac:
-            found.append((r.get("Name") or "", mac))
+            found.append((clean(r.get("Name")), mac))
     if not found:  # 감지 실패 시 파이썬 기본 값 (가상 주소일 수 있음)
         node = uuid.getnode()
         found.append(("기본 어댑터", ":".join(f"{(node >> sh) & 0xFF:02X}" for sh in range(40, -1, -8))))
     return found
 
 
+def maker_from_model(model):
+    up = model.upper()
+    for key, maker in DISK_MAKERS:
+        if re.search(r"(^|[^A-Z])" + re.escape(key) + r"([^A-Z]|$)", up):
+            return maker
+    return model.split(" ")[0] if model else ""
+
+
+def human_size(size):
+    if size >= 10 ** 12:
+        return f"{size / 10 ** 12:.1f}TB".replace(".0TB", "TB")
+    return f"{round(size / 10 ** 9)}GB" if size else ""
+
+
 def detect_specs():
-    """부품별 감지 이름과 수량: {카테고리: [(이름, 수량), ...]}"""
+    """{구분: [{model, maker, cap, qty}, ...]} - 보드, CPU, 메모리, 저장장치, 그래픽카드만 감지."""
     from collections import Counter
-    specs = {"CPU": [], "VGA": [], "메인보드": [], "RAM": [], "SSD": [], "HDD": []}
-    for r in ps_json("Get-CimInstance Win32_Processor | Select-Object Name"):
-        specs["CPU"].append((str(r.get("Name") or "").strip(), 1))
-    for r in ps_json("Get-CimInstance Win32_VideoController | Select-Object Name"):
-        name = str(r.get("Name") or "").strip()
-        if name and "Basic" not in name and "Microsoft" not in name:
-            specs["VGA"].append((name, 1))
+    out = {"CPU": [], "VGA": [], "메인보드": [], "RAM": [], "HDD": [], "SSD": []}
+
+    for r in ps_json("Get-CimInstance Win32_Processor | Select-Object Name,Manufacturer"):
+        comp = clean(r.get("Manufacturer"))
+        out["CPU"].append({"model": clean(r.get("Name")), "maker": MAKER_MAP.get(comp, comp), "cap": "", "qty": 1})
+
+    for r in ps_json("Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility"):
+        name = clean(r.get("Name"))
+        if not name or "Basic" in name or "Microsoft" in name:
+            continue
+        comp = clean(r.get("AdapterCompatibility"))
+        maker = MAKER_MAP.get(comp, comp)
+        if not maker:
+            maker = "NVIDIA" if "NVIDIA" in name.upper() or "RTX" in name.upper() else (
+                "AMD" if "RADEON" in name.upper() or "AMD" in name.upper() else "Intel" if "INTEL" in name.upper() else "")
+        out["VGA"].append({"model": name, "maker": maker, "cap": "", "qty": 1})
+
     for r in ps_json("Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer,Product"):
-        specs["메인보드"].append((f"{r.get('Manufacturer', '')} {r.get('Product', '')}".strip(), 1))
+        out["메인보드"].append({"model": clean(r.get("Product")), "maker": clean(r.get("Manufacturer")),
+                               "cap": "", "qty": 1})
+
     ram = Counter()
     for r in ps_json("Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,Capacity,Speed"):
         gb = int(r.get("Capacity") or 0) // (1024 ** 3)
-        ram[f"{gb}GB {r.get('Speed') or ''}MHz {str(r.get('Manufacturer') or '').strip()}".strip()] += 1
-    specs["RAM"] = [(k, v) for k, v in ram.items()]
+        maker_raw = clean(r.get("Manufacturer"))
+        maker = MEM_MAKER_MAP.get(maker_raw.upper(), MEM_MAKER_MAP.get(maker_raw, maker_raw)) or "알 수 없음"
+        ram[(maker, gb, r.get("Speed"))] += 1
+    for (maker, gb, speed), qty in ram.items():
+        out["RAM"].append({"model": f"{gb}GB DDR {speed or ''}MHz".replace("  ", " ").strip(),
+                           "maker": maker, "cap": f"{gb}GB", "qty": qty})
+
     for r in ps_json("Get-CimInstance Win32_DiskDrive | Select-Object Model,Size"):
-        model = str(r.get("Model") or "").strip()
-        gb = int(r.get("Size") or 0) // (1000 ** 3)
-        cat = "SSD" if re.search(r"SSD|NVME|990|980|970|870|860|PRO|EVO|QVO", model.upper()) else "HDD"
-        specs[cat].append((f"{model} {gb}GB" if gb else model, 1))
-    return specs
+        model = clean(r.get("Model"))
+        size = int(r.get("Size") or 0)
+        cat = "SSD" if SSD_RE.search(model.upper()) else "HDD"
+        out[cat].append({"model": model, "maker": maker_from_model(model),
+                         "cap": human_size(size), "qty": 1})
+    return out
 
 
-# ---------- 감지 이름 -> 단가표 제품명 매칭 ----------
+# ---------- 감지 이름 -> 단가표 제품명 (확인 질문 없이 자동 매칭) ----------
 ALIAS = {"ULTRA": "울트라", "SAMSUNG": "삼성", "삼성전자": "삼성"}
-STOP = {"INTEL", "CORE", "TM", "R", "NVIDIA", "GEFORCE", "AMD", "CPU", "MEMORY", "MHZ", "GB", "ASUS", "MSI", "GIGABYTE"}
+STOP = {"INTEL", "CORE", "TM", "R", "NVIDIA", "GEFORCE", "AMD", "CPU", "MEMORY", "MHZ", "GB",
+        "ASUS", "MSI", "GIGABYTE"}
 
 
 def tokens(text):
@@ -343,31 +395,23 @@ def jaccard(a, b):
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
-def resolve(detected, cat, names):
-    """(제품명, 방식) 반환. 방식: 자동 / 선택 / 직접 / 미매칭"""
+def match_price(model, cat, names):
+    """단가표에 확실히 맞는 제품명을 찾으면 그 이름, 아니면 None."""
     pool = [n for n in names if n[0] == cat] or names
-    scored = sorted(((jaccard(tokens(detected), tokens(n[1])), n[1]) for n in pool), reverse=True)
-    best = scored[0] if scored else (0.0, "")
-    second = scored[1][0] if len(scored) > 1 else 0.0
-    if best[0] >= 0.6 and best[0] - second >= 0.15:
-        return best[1], "자동"
-    print(f"  확인 필요 - 감지된 이름: {detected}")
-    top = [x for x in scored[:5] if x[0] > 0]
-    for i, (sc, n) in enumerate(top, start=1):
-        print(f"   {i}. {n}  (일치도 {sc:.0%})")
-    default = "1" if top else "0"
-    s = ask(f"   번호 선택 (Enter={default}번 / 0=감지 이름 그대로 / 다른 제품명 직접 입력): ", default)
-    if s.isdigit() and 1 <= int(s) <= len(top):
-        return top[int(s) - 1][1], "선택"
-    if s == "0":
-        return detected, "미매칭"
-    if s.isdigit():
-        return detected, "미매칭"
-    return s, "직접"
+    if cat == "메인보드":
+        m = re.search(r"[ZBHXQA]\d{3}", model.upper())
+        if m:
+            hits = [n for n in pool if m.group() in n[1].upper()]
+            if len(hits) == 1:
+                return hits[0][1]
+    scored = sorted(((jaccard(tokens(model), tokens(n[1])), n[1]) for n in pool), reverse=True)
+    if scored and scored[0][0] >= 0.5 and (len(scored) < 2 or scored[0][0] - scored[1][0] >= 0.1):
+        return scored[0][1]
+    return None
 
 
-def export_spec(mac, parts, prices, out_dir):
-    """이 PC의 감지된 사양과 금액을 별도 엑셀 파일로 저장합니다."""
+def export_spec(mac, rows, prices, out_dir):
+    """이 PC의 확인 항목(보드, CPU, 메모리, 저장장치, 그래픽카드)과 금액을 엑셀로 저장."""
     from openpyxl import Workbook
     wb = Workbook()
     ws = wb.active
@@ -376,35 +420,31 @@ def export_spec(mac, parts, prices, out_dir):
     ws["A1"].font = Font(name=FONT, size=11, bold=True)
     ws["A2"] = f"작성일: {dt.date.today().isoformat()}  (단가는 매입단가표 기준, 검수 후 확정)"
     ws["A2"].font = Font(name=FONT, size=9, italic=True, color="595959")
-    headers = ["카테고리", "제품명", "수량", "단가(원)", "금액(원)", "확인"]
+    headers = ["구분", "제조사", "모델 / 종류", "용량", "수량", "단가(원)", "금액(원)", "단가표 매칭"]
     for i, h in enumerate(headers, start=1):
         c = ws.cell(row=4, column=i, value=h)
         c.font = F_HEAD
         c.fill = FILL_HEAD
         c.alignment = Alignment(horizontal="center")
         c.border = BORDER
-    rows = [p for p in parts if p["mac"] == mac]
-    for r, p in enumerate(rows, start=5):
-        unit = prices.get(p["name"], 0)
-        ws[f"A{r}"] = p["cat"]
-        ws[f"B{r}"] = p["name"]
-        ws[f"C{r}"] = p["qty"]
-        ws[f"D{r}"] = unit
-        ws[f"E{r}"] = f"=C{r}*D{r}"
-        ws[f"F{r}"] = '=IF(D%d=0,"단가없음","")' % r
-        for col in "ABCDEF":
-            ws[f"{col}{r}"].font = F_BODY
-            ws[f"{col}{r}"].border = BORDER
-        ws[f"D{r}"].number_format = MONEY
-        ws[f"E{r}"].number_format = MONEY
+    for r, row in enumerate(rows, start=5):
+        unit = prices.get(row["product"], 0)
+        vals = [row["cat"], row["maker"], row["model"], row["cap"], row["qty"], unit, f"=E{r}*F{r}",
+                row["product"] if unit else "단가없음"]
+        for i, v in enumerate(vals, start=1):
+            c = ws.cell(row=r, column=i, value=v)
+            c.font = F_BODY
+            c.border = BORDER
+        ws[f"F{r}"].number_format = MONEY
+        ws[f"G{r}"].number_format = MONEY
     last = 4 + len(rows)
     tot = last + 1
-    ws[f"D{tot}"] = "합계"
-    ws[f"D{tot}"].font = Font(name=FONT, size=10, bold=True)
-    ws[f"E{tot}"] = f"=SUM(E5:E{last})" if rows else 0
-    ws[f"E{tot}"].font = Font(name=FONT, size=10, bold=True)
-    ws[f"E{tot}"].number_format = MONEY
-    for col, w in zip("ABCDEF", [12, 44, 8, 14, 16, 12]):
+    ws[f"F{tot}"] = "합계"
+    ws[f"F{tot}"].font = Font(name=FONT, size=10, bold=True)
+    ws[f"G{tot}"] = f"=SUM(G5:G{last})" if rows else 0
+    ws[f"G{tot}"].font = Font(name=FONT, size=10, bold=True)
+    ws[f"G{tot}"].number_format = MONEY
+    for col, w in zip("ABCDEFGH", [10, 18, 46, 10, 8, 14, 16, 40]):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A5"
     out = Path(out_dir) / f"사양_{mac.replace(':', '')}.xlsx"
@@ -424,28 +464,23 @@ def auto_register(comps, parts, names, prices, out_dir):
         mac = macs[min(idx, len(macs)) - 1][1]
     print(f"  맥주소: {mac}")
     if mac in comps:
-        c = comps[mac]
-        print(f"  이미 등록된 컴퓨터입니다 ({c['name'] or '이름 없음'}). 수정 메뉴(3)를 이용하세요.")
+        print("  이미 등록된 컴퓨터입니다. 수정 메뉴(3)를 이용하세요.")
         return
 
     specs = detect_specs()
-    # 컴퓨터명과 메모는 묻지 않고 빈칸으로 둡니다 (맥주소는 중복 확인을 위해 자동으로 저장)
     comps[mac] = {"name": "", "memo": "", "date": dt.date.today().isoformat()}
-
-    print("  부품 매칭:")
-    added = 0
-    for cat in ["CPU", "VGA", "메인보드", "RAM", "SSD", "HDD"]:
-        for detected, qty in specs.get(cat, []):
-            product, how = resolve(detected, cat, names)
-            parts.append({"mac": mac, "cat": cat, "name": product, "qty": qty})
-            added += 1
-            tag = {"자동": "자동", "선택": "선택", "직접": "직접", "미매칭": "단가없음"}[how]
-            print(f"   [{cat}] {product} x{qty}  ({tag})")
-    if added == 0:
-        print("  감지된 부품이 없습니다. (Windows에서 실행했는지 확인하세요)")
-    total = comp_total(mac, parts, prices)
-    print(f"  등록 완료. 합계: {total:,}원")
-    out = export_spec(mac, parts, prices, out_dir)
+    rows = []
+    for cat in ["CPU", "VGA", "메인보드", "RAM", "HDD", "SSD"]:
+        for it in specs.get(cat, []):
+            product = match_price(it["model"], cat, names) or it["model"]
+            parts.append({"mac": mac, "cat": cat, "name": product, "qty": it["qty"]})
+            rows.append({"cat": cat, "maker": it["maker"], "model": it["model"], "cap": it["cap"],
+                         "qty": it["qty"], "product": product})
+            print(f"   [{cat}] {it['maker']} {it['model']} {it['cap']} x{it['qty']}")
+    if not rows:
+        print("  감지된 항목이 없습니다. (Windows에서 실행했는지 확인하세요)")
+    print(f"  등록 완료. 합계: {comp_total(mac, parts, prices):,}원")
+    out = export_spec(mac, rows, prices, out_dir)
     print(f"  사양 엑셀 저장: {out}")
 
 
