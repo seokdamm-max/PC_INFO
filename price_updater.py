@@ -14,6 +14,27 @@ import requests
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
 
+
+def app_dir():
+    """exe로 실행하면 exe가 있는 폴더, 파이썬으로 실행하면 스크립트가 있는 폴더."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent
+
+
+def run_with_pause(func):
+    """오류가 나도 창이 바로 닫히지 않도록 메시지를 보여주고 Enter를 기다립니다."""
+    try:
+        func()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            print(f"\n종료 코드: {e.code}")
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    finally:
+        input("\n[Enter]를 누르면 창이 닫힙니다...")
+
 BASE = "https://www.worldmemory.co.kr/m/price/mobileComputer.do?ctgry_no1={}"
 CATEGORIES = {  # 카테고리명 : 사이트 ctgry_no1
     "CPU": 8,
@@ -83,10 +104,13 @@ def fetch_category(cat, ctgry_no):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("사용법: python price_updater.py <엑셀파일>")
-        sys.exit(1)
-    src = Path(sys.argv[1])
+    if len(sys.argv) >= 2:
+        src = Path(sys.argv[1])
+    else:
+        src = app_dir() / "부품시세_견적표.xlsx"
+    if not src.exists():
+        sys.exit(f"엑셀 파일을 찾을 수 없습니다: {src}\n(프로그램과 같은 폴더에 부품시세_견적표.xlsx를 두세요)")
+    print(f"사용 파일: {src}")
     today = dt.date.today().strftime("%Y-%m-%d")
 
     all_rows = []
@@ -102,7 +126,7 @@ def main():
         print("수집된 항목이 없습니다. 사이트 구조가 바뀌었거나 접속이 막혔을 수 있습니다.")
         sys.exit(2)
 
-    csv_path = Path(f"단가_백업_{today}.csv")
+    csv_path = src.parent / f"단가_백업_{today}.csv"
     with csv_path.open("w", encoding="utf-8-sig") as f:
         f.write("카테고리,제품명,제조사/계열,매입단가(원)\n")
         for cat, name, maker, price in all_rows:
@@ -132,4 +156,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_pause(main)

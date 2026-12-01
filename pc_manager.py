@@ -15,6 +15,27 @@ from pathlib import Path
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
+
+def app_dir():
+    """exe로 실행하면 exe가 있는 폴더, 파이썬으로 실행하면 스크립트가 있는 폴더."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent
+
+
+def run_with_pause(func):
+    """오류가 나도 창이 바로 닫히지 않도록 메시지를 보여주고 Enter를 기다립니다."""
+    try:
+        func()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            print(f"\n종료 코드: {e.code}")
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    finally:
+        input("\n[Enter]를 누르면 창이 닫힙니다...")
+
 FONT = "Arial"
 MAC_RE = re.compile(r"^[0-9A-F]{12}$")
 CATS = ["CPU", "VGA", "RAM", "메인보드", "HDD", "SSD", "기타"]
@@ -312,8 +333,7 @@ def main():
     if len(sys.argv) >= 2:
         path = Path(sys.argv[1])
     else:  # 인자 없이 더블클릭 실행하면 실행 파일과 같은 폴더의 기본 파일 사용
-        base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-        path = base / "부품시세_견적표.xlsx"
+        path = app_dir() / "부품시세_견적표.xlsx"
     if not path.exists():
         print(f"파일을 찾을 수 없습니다: {path}")
         input("Enter를 누르면 종료합니다...")
@@ -349,4 +369,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_with_pause(main)
