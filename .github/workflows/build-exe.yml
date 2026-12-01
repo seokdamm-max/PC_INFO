@@ -1,1 +1,32 @@
+name: build-exe
 
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install openpyxl requests beautifulsoup4 pyinstaller
+
+      - name: Build pc_manager.exe
+        run: python -m PyInstaller --onefile --name pc_manager pc_manager.py
+
+      - name: Build price_updater.exe
+        run: python -m PyInstaller --onefile --name price_updater price_updater.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PC_INFO_exe
+          path: |
+            dist/pc_manager.exe
+            dist/price_updater.exe
