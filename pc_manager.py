@@ -8,7 +8,12 @@
 """
 import re
 import sys
+import json
+import uuid
 import shutil
+import socket
+import platform
+import subprocess
 import datetime as dt
 from pathlib import Path
 
@@ -256,6 +261,147 @@ def manage_parts(mac, parts, names, prices):
             print("  잘못된 입력입니다.")
 
 
+# ---------- 자동 감지 (Windows) ----------
+CREATE_NO_WINDOW = 0x08000000
+
+
+def ps_json(cmd):
+    """PowerShell 명령 결과를 JSON 목록으로 받습니다. Windows가 아니면 빈 목록."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+             cmd + " | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=60,
+            creationflags=CREATE_NO_WINDOW,
+        ).stdout.strip()
+        if not out:
+            return []
+        data = json.loads(out)
+        return data if isinstance(data, list) else [data]
+    except Exception:
+        return []
+
+
+def detect_macs():
+    """물리 네트워크 카드의 맥주소 목록 [(어댑터명, 맥주소)]."""
+    found = []
+    for r in ps_json("Get-NetAdapter -Physical | Where-Object {$_.Status -eq 'Up'} "
+                     "| Select-Object Name,MacAddress"):
+        mac = norm_mac(str(r.get("MacAddress") or ""))
+        if mac:
+            found.append((r.get("Name") or "", mac))
+    if not found:  # 감지 실패 시 파이썬 기본 값 (가상 주소일 수 있음)
+        node = uuid.getnode()
+        found.append(("기본 어댑터", ":".join(f"{(node >> sh) & 0xFF:02X}" for sh in range(40, -1, -8))))
+    return found
+
+
+def detect_specs():
+    """부품별 감지 이름과 수량: {카테고리: [(이름, 수량), ...]}"""
+    from collections import Counter
+    specs = {"CPU": [], "VGA": [], "메인보드": [], "RAM": [], "SSD": [], "HDD": []}
+    for r in ps_json("Get-CimInstance Win32_Processor | Select-Object Name"):
+        specs["CPU"].append((str(r.get("Name") or "").strip(), 1))
+    for r in ps_json("Get-CimInstance Win32_VideoController | Select-Object Name"):
+        name = str(r.get("Name") or "").strip()
+        if name and "Basic" not in name and "Microsoft" not in name:
+            specs["VGA"].append((name, 1))
+    for r in ps_json("Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer,Product"):
+        specs["메인보드"].append((f"{r.get('Manufacturer', '')} {r.get('Product', '')}".strip(), 1))
+    ram = Counter()
+    for r in ps_json("Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,Capacity,Speed"):
+        gb = int(r.get("Capacity") or 0) // (1024 ** 3)
+        ram[f"{gb}GB {r.get('Speed') or ''}MHz {str(r.get('Manufacturer') or '').strip()}".strip()] += 1
+    specs["RAM"] = [(k, v) for k, v in ram.items()]
+    for r in ps_json("Get-CimInstance Win32_DiskDrive | Select-Object Model,Size"):
+        model = str(r.get("Model") or "").strip()
+        gb = int(r.get("Size") or 0) // (1000 ** 3)
+        cat = "SSD" if re.search(r"SSD|NVME|990|980|970|870|860|PRO|EVO|QVO", model.upper()) else "HDD"
+        specs[cat].append((f"{model} {gb}GB" if gb else model, 1))
+    return specs
+
+
+# ---------- 감지 이름 -> 단가표 제품명 매칭 ----------
+ALIAS = {"ULTRA": "울트라", "SAMSUNG": "삼성", "삼성전자": "삼성"}
+STOP = {"INTEL", "CORE", "TM", "R", "NVIDIA", "GEFORCE", "AMD", "CPU", "MEMORY", "MHZ", "GB", "ASUS", "MSI", "GIGABYTE"}
+
+
+def tokens(text):
+    t = text.upper().replace("GB", "G")
+    toks = re.findall(r"[가-힣]+|[A-Z]+\d+[A-Z]*|\d+[A-Z]*|[A-Z]{2,}", t)
+    out = set()
+    for x in toks:
+        x = ALIAS.get(x, x)
+        if x and x not in STOP:
+            out.add(x)
+    return out
+
+
+def jaccard(a, b):
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def resolve(detected, cat, names):
+    """(제품명, 방식) 반환. 방식: 자동 / 선택 / 직접 / 미매칭"""
+    pool = [n for n in names if n[0] == cat] or names
+    scored = sorted(((jaccard(tokens(detected), tokens(n[1])), n[1]) for n in pool), reverse=True)
+    best = scored[0] if scored else (0.0, "")
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if best[0] >= 0.6 and best[0] - second >= 0.15:
+        return best[1], "자동"
+    print(f"  확인 필요 - 감지된 이름: {detected}")
+    top = [x for x in scored[:5] if x[0] > 0]
+    for i, (sc, n) in enumerate(top, start=1):
+        print(f"   {i}. {n}  (일치도 {sc:.0%})")
+    default = "1" if top else "0"
+    s = ask(f"   번호 선택 (Enter={default}번 / 0=감지 이름 그대로 / 다른 제품명 직접 입력): ", default)
+    if s.isdigit() and 1 <= int(s) <= len(top):
+        return top[int(s) - 1][1], "선택"
+    if s == "0":
+        return detected, "미매칭"
+    if s.isdigit():
+        return detected, "미매칭"
+    return s, "직접"
+
+
+def auto_register(comps, parts, names, prices):
+    print("  이 컴퓨터의 맥주소와 사양을 읽는 중...")
+    macs = detect_macs()
+    if len(macs) == 1:
+        mac = macs[0][1]
+    else:
+        for i, (adapter, m) in enumerate(macs, start=1):
+            print(f"   {i}. {adapter}  {m}")
+        idx = ask_int("  어느 네트워크 카드를 기준으로 할까요? 번호: ", 1)
+        mac = macs[min(idx, len(macs)) - 1][1]
+    print(f"  맥주소: {mac}")
+    if mac in comps:
+        c = comps[mac]
+        print(f"  이미 등록된 컴퓨터입니다 ({c['name'] or '이름 없음'}). 수정 메뉴(3)를 이용하세요.")
+        return
+
+    specs = detect_specs()
+    comps[mac] = {"name": socket.gethostname(), "memo": "",
+                  "date": dt.date.today().isoformat()}
+    comps[mac]["name"] = ask(f"  컴퓨터명 (Enter={comps[mac]['name']}): ", comps[mac]["name"])
+    comps[mac]["memo"] = ask("  메모 (없으면 Enter): ", "")
+
+    print("  부품 매칭:")
+    added = 0
+    for cat in ["CPU", "VGA", "메인보드", "RAM", "SSD", "HDD"]:
+        for detected, qty in specs.get(cat, []):
+            product, how = resolve(detected, cat, names)
+            parts.append({"mac": mac, "cat": cat, "name": product, "qty": qty})
+            added += 1
+            tag = {"자동": "자동", "선택": "선택", "직접": "직접", "미매칭": "단가없음"}[how]
+            print(f"   [{cat}] {product} x{qty}  ({tag})")
+    if added == 0:
+        print("  감지된 부품이 없습니다. (Windows에서 실행했는지 확인하세요)")
+    print(f"  등록 완료. 합계: {comp_total(mac, parts, prices):,}원")
+
+
 # ---------- 컴퓨터 ----------
 def input_mac(comps, must_exist):
     while True:
@@ -348,14 +494,17 @@ def main():
     while True:
         print("\n=== 컴퓨터 사양 관리 ===")
         print("1. 목록/합계 보기")
-        print("2. 컴퓨터 추가")
+        print("2. 이 컴퓨터 자동 등록 (맥주소·사양 자동 감지)")
         print("3. 컴퓨터 수정 (이름/메모/부품)")
         print("4. 컴퓨터 삭제")
+        print("5. 직접 입력으로 추가")
         print("0. 저장하고 종료")
         choice = ask("선택: ")
         if choice == "1":
             list_computers(comps, parts, prices)
         elif choice == "2":
+            auto_register(comps, parts, names, prices)
+        elif choice == "5":
             add_computer(comps, parts, names, prices)
         elif choice == "3":
             edit_computer(comps, parts, names, prices)
