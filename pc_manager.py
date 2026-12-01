@@ -366,7 +366,53 @@ def resolve(detected, cat, names):
     return s, "직접"
 
 
-def auto_register(comps, parts, names, prices):
+def export_spec(mac, parts, prices, out_dir):
+    """이 PC의 감지된 사양과 금액을 별도 엑셀 파일로 저장합니다."""
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "사양"
+    ws["A1"] = f"맥주소: {mac}"
+    ws["A1"].font = Font(name=FONT, size=11, bold=True)
+    ws["A2"] = f"작성일: {dt.date.today().isoformat()}  (단가는 매입단가표 기준, 검수 후 확정)"
+    ws["A2"].font = Font(name=FONT, size=9, italic=True, color="595959")
+    headers = ["카테고리", "제품명", "수량", "단가(원)", "금액(원)", "확인"]
+    for i, h in enumerate(headers, start=1):
+        c = ws.cell(row=4, column=i, value=h)
+        c.font = F_HEAD
+        c.fill = FILL_HEAD
+        c.alignment = Alignment(horizontal="center")
+        c.border = BORDER
+    rows = [p for p in parts if p["mac"] == mac]
+    for r, p in enumerate(rows, start=5):
+        unit = prices.get(p["name"], 0)
+        ws[f"A{r}"] = p["cat"]
+        ws[f"B{r}"] = p["name"]
+        ws[f"C{r}"] = p["qty"]
+        ws[f"D{r}"] = unit
+        ws[f"E{r}"] = f"=C{r}*D{r}"
+        ws[f"F{r}"] = '=IF(D%d=0,"단가없음","")' % r
+        for col in "ABCDEF":
+            ws[f"{col}{r}"].font = F_BODY
+            ws[f"{col}{r}"].border = BORDER
+        ws[f"D{r}"].number_format = MONEY
+        ws[f"E{r}"].number_format = MONEY
+    last = 4 + len(rows)
+    tot = last + 1
+    ws[f"D{tot}"] = "합계"
+    ws[f"D{tot}"].font = Font(name=FONT, size=10, bold=True)
+    ws[f"E{tot}"] = f"=SUM(E5:E{last})" if rows else 0
+    ws[f"E{tot}"].font = Font(name=FONT, size=10, bold=True)
+    ws[f"E{tot}"].number_format = MONEY
+    for col, w in zip("ABCDEF", [12, 44, 8, 14, 16, 12]):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A5"
+    out = Path(out_dir) / f"사양_{mac.replace(':', '')}.xlsx"
+    wb.save(out)
+    return out
+
+
+def auto_register(comps, parts, names, prices, out_dir):
     print("  이 컴퓨터의 맥주소와 사양을 읽는 중...")
     macs = detect_macs()
     if len(macs) == 1:
@@ -383,10 +429,8 @@ def auto_register(comps, parts, names, prices):
         return
 
     specs = detect_specs()
-    comps[mac] = {"name": socket.gethostname(), "memo": "",
-                  "date": dt.date.today().isoformat()}
-    comps[mac]["name"] = ask(f"  컴퓨터명 (Enter={comps[mac]['name']}): ", comps[mac]["name"])
-    comps[mac]["memo"] = ask("  메모 (없으면 Enter): ", "")
+    # 컴퓨터명과 메모는 묻지 않고 빈칸으로 둡니다 (맥주소는 중복 확인을 위해 자동으로 저장)
+    comps[mac] = {"name": "", "memo": "", "date": dt.date.today().isoformat()}
 
     print("  부품 매칭:")
     added = 0
@@ -399,7 +443,10 @@ def auto_register(comps, parts, names, prices):
             print(f"   [{cat}] {product} x{qty}  ({tag})")
     if added == 0:
         print("  감지된 부품이 없습니다. (Windows에서 실행했는지 확인하세요)")
-    print(f"  등록 완료. 합계: {comp_total(mac, parts, prices):,}원")
+    total = comp_total(mac, parts, prices)
+    print(f"  등록 완료. 합계: {total:,}원")
+    out = export_spec(mac, parts, prices, out_dir)
+    print(f"  사양 엑셀 저장: {out}")
 
 
 # ---------- 컴퓨터 ----------
@@ -503,7 +550,7 @@ def main():
         if choice == "1":
             list_computers(comps, parts, prices)
         elif choice == "2":
-            auto_register(comps, parts, names, prices)
+            auto_register(comps, parts, names, prices, path.parent)
         elif choice == "5":
             add_computer(comps, parts, names, prices)
         elif choice == "3":
